@@ -1,0 +1,266 @@
+import os
+import sys
+import time
+from pathlib import Path
+from datetime import datetime
+from typing import List, Dict, Any
+
+from dotenv import load_dotenv
+from instagrapi import Client
+from instagrapi.exceptions import ChallengeRequired
+from instagrapi.mixins.challenge import ChallengeChoice
+from pymongo import MongoClient, ASCENDING, errors
+
+load_dotenv()
+
+MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+MONGODB_DB = os.getenv("MONGODB_DB", "postoryai")
+MONGODB_COLLECTION = os.getenv("MONGODB_COLLECTION", "influencer_posts")
+
+SESSION_DIR = Path(__file__).resolve().parent / "session"
+SESSION_DIR.mkdir(exist_ok=True)
+SESSION_FILE = SESSION_DIR / "instagram_session.json"
+SCRAPE_DELAY = int(os.getenv("SCRAPE_DELAY_SECONDS", "3"))
+
+# -------------------------------------------------------------------
+# 1) Connexion MongoDB
+# -------------------------------------------------------------------
+def get_mongo_collection():
+    client = MongoClient(MONGODB_URI)
+    db = client[MONGODB_DB]
+    collection = db[MONGODB_COLLECTION]
+    # index pour éviter les doublons post_id + brand
+    collection.create_index(
+        [("post_id", ASCENDING), ("brand", ASCENDING)],
+        unique=True,
+        name="uniq_post_brand"
+    )
+    return collection
+
+# -------------------------------------------------------------------
+# 2) Client Instagram (instagrapi)
+# -------------------------------------------------------------------
+def _challenge_code_handler(username: str, choice: ChallengeChoice) -> str | None:
+    """Demande a l'utilisateur le code 6 chiffres envoye par Instagram (SMS ou email)."""
+    channel = "SMS" if choice == ChallengeChoice.SMS else "email"
+    print(f"\n>>> Instagram demande une verification ({channel}).")
+    while True:
+        code = input(f"Entre le code a 6 chiffres recu pour {username}: ").strip()
+        if code and len(code) == 6 and code.isdigit():
+            return code
+        if code:
+            print("Le code doit faire exactement 6 chiffres.")
+
+
+def _change_password_handler(username: str) -> str | None:
+    """Demande un nouveau mot de passe si Instagram exige un changement."""
+    print(f"\n>>> Instagram exige un nouveau mot de passe pour {username}.")
+    pwd = input("Entre le nouveau mot de passe a utiliser: ").strip()
+    return pwd if pwd else None
+
+
+def _login_instagram() -> Client:
+    """Connexion Instagram avec reprise de session si possible."""
+    cl = Client()
+    cl.delay_range = [1, 3]
+    cl.challenge_code_handler = _challenge_code_handler
+    cl.change_password_handler = _change_password_handler
+    username = os.getenv("INSTAGRAM_USERNAME", "").strip()
+    password = os.getenv("INSTAGRAM_PASSWORD", "")
+
+    if SESSION_FILE.exists():
+        try:
+            cl.load_settings(SESSION_FILE)
+            for _ in range(3):
+                try:
+                    cl.login(username, password)
+                    return cl
+                except ChallengeRequired:
+                    cl.challenge_resolve(cl.last_json)
+                    time.sleep(2)
+        except Exception:
+            cl.logout()
+            SESSION_FILE.unlink(missing_ok=True)
+
+    if not username or not password:
+        raise ValueError("Renseigne INSTAGRAM_USERNAME et INSTAGRAM_PASSWORD dans .env")
+
+    # Boucle de login + resolution de challenge (Instagram peut redemander un defi)
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        try:
+            cl.login(username, password)
+            cl.dump_settings(SESSION_FILE)
+            return cl
+        except ChallengeRequired:
+            if attempt == max_attempts - 1:
+                print("\n>>> Instagram demande une verification que ce script ne peut pas faire ici.")
+                print("    1. Ouvre instagram.com dans ton navigateur et connecte-toi avec ce compte.")
+                print("    2. Complete toute verification (code SMS/email, captcha, etc.).")
+                print("    3. Supprime le fichier 'session/instagram_session.json' puis relance ce script.")
+                sys.exit(1)
+            try:
+                cl.challenge_resolve(cl.last_json)
+            except ChallengeRequired:
+                pass  # last_json mis a jour, on refait un tour
+            time.sleep(2)
+    return cl
+
+
+def _media_to_post(media) -> Dict[str, Any]:
+    """Convertit un objet Media instagrapi vers le format attendu par le pipeline."""
+    caption = (media.caption_text or "").strip()
+    permalink = f"https://www.instagram.com/p/{media.code}/" if getattr(media, "code", None) else None
+    media_url = getattr(media, "video_url", None) or getattr(media, "thumbnail_url", None)
+    return {
+        "id": str(media.pk),
+        "caption": caption or None,
+        "media_url": media_url,
+        "permalink": permalink,
+        "timestamp": media.taken_at.isoformat() + "Z" if media.taken_at else None,
+        "like_count": getattr(media, "like_count", None) or 0,
+        "comments_count": getattr(media, "comment_count", None) or 0,
+    }
+
+
+class InstagramClient:
+    def __init__(self):
+        self._client: Client | None = None
+
+    def _get_client(self) -> Client:
+        if self._client is None:
+            self._client = _login_instagram()
+        return self._client
+
+    def fetch_recent_posts(self, username: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """Recupere les posts recents via instagrapi."""
+        username = username.strip().lstrip("@")
+        if not username:
+            return []
+        cl = self._get_client()
+        time.sleep(SCRAPE_DELAY)
+        try:
+            user_id = cl.user_id_from_username(username)
+        except Exception as e:
+            print(f"  Erreur user_id {username}: {e}")
+            return []
+        time.sleep(SCRAPE_DELAY)
+        try:
+            medias = cl.user_medias(user_id, amount=limit)
+        except Exception as e:
+            print(f"  Erreur medias {username}: {e}")
+            return []
+        return [_media_to_post(m) for m in medias]
+
+
+# -------------------------------------------------------------------
+# 3) Détection des collaborations avec marques tunisiennes
+# -------------------------------------------------------------------
+def detect_collaboration(
+    post: Dict[str, Any],
+    brand_names: List[str]
+) -> Dict[str, Any] | None:
+    caption = (post.get("caption") or "").lower()
+    detected_by = set()
+
+    for brand in brand_names:
+        b = brand.lower().strip()
+        if not b:
+            continue
+
+        if b in caption:
+            detected_by.add("caption")
+
+        # Tu peux ajouter d'autres signaux (hashtags, mentions, etc.)
+        hashtag = f"#{b.replace(' ', '')}"
+        if hashtag in caption:
+            detected_by.add("hashtag")
+
+    if not detected_by:
+        return None
+
+    # Pour l'instant on associe le post à la PREMIÈRE marque trouvée
+    for brand in brand_names:
+        if brand.lower() in caption:
+            return {
+                "brand": brand,
+                "detected_by": list(detected_by)
+            }
+
+    return None
+
+
+# -------------------------------------------------------------------
+# 4) Sauvegarde dans MongoDB
+# -------------------------------------------------------------------
+def save_post(
+    collection,
+    influencer_username: str,
+    post: Dict[str, Any],
+    collab_info: Dict[str, Any]
+):
+    doc = {
+        "influencer_username": influencer_username,
+        "brand": collab_info["brand"],
+        "post_id": post["id"],
+        "caption": post.get("caption"),
+        "media_url": post.get("media_url"),
+        "permalink": post.get("permalink"),
+        "timestamp": post.get("timestamp"),
+        "likes": post.get("like_count"),
+        "comments": post.get("comments_count"),
+        "detected_by": collab_info["detected_by"],
+        "created_at": datetime.utcnow().isoformat()
+    }
+
+    try:
+        collection.insert_one(doc)
+        print(f"[OK] Sauvegardé post {post['id']} pour {influencer_username} / {collab_info['brand']}")
+    except errors.DuplicateKeyError:
+        print(f"[SKIP] Post déjà existant {post['id']} pour {influencer_username} / {collab_info['brand']}")
+
+
+# -------------------------------------------------------------------
+# 5) Pipeline principal
+# -------------------------------------------------------------------
+def collect_for_influencers(
+    influencers: List[str],
+    brand_names: List[str],
+    limit_per_influencer: int = 50
+):
+    collection = get_mongo_collection()
+    ig = InstagramClient()
+
+    for username in influencers:
+        print(f"\n=== Traitement de l'influenceur: {username} ===")
+        posts = ig.fetch_recent_posts(username, limit=limit_per_influencer)
+
+        for post in posts:
+            collab_info = detect_collaboration(post, brand_names)
+            if collab_info:
+                save_post(collection, username, post, collab_info)
+
+
+if __name__ == "__main__":
+    # À personnaliser avec ta liste d'influenceurs tunisiens
+    INFLUENCERS_TN = [
+        "influenceur_tunisien_1",
+        "influenceur_tunisien_2",
+        # ...
+    ]
+
+    # À personnaliser avec ta liste de marques tunisiennes
+    BRANDS_TN = [
+        "Marque Tunisienne 1",
+        "Marque Tunisienne 2",
+        # "Ooredoo Tunisie", "Orange Tunisie", ...
+    ]
+
+    try:
+        collect_for_influencers(INFLUENCERS_TN, BRANDS_TN, limit_per_influencer=100)
+    except ChallengeRequired:
+        print("\n>>> Instagram demande une verification que ce script ne peut pas faire ici.")
+        print("    1. Ouvre instagram.com dans ton navigateur et connecte-toi avec ce compte.")
+        print("    2. Complete toute verification (code SMS/email, captcha, etc.).")
+        print("    3. Supprime le fichier 'session/instagram_session.json' puis relance ce script.")
+        sys.exit(1)
